@@ -260,13 +260,18 @@ def unslip(data):
     return out
 
 
+USB1 = b"[stats] up 12s heap 137488 refresh 317Hz maxTick 623us stack 5940 clients 0 subs 0 usb 1 ip 192.168.1.27\r\n"  # the panel's 5 s stats line: USB packets are arriving
+
+
 class FakePort:
-    def __init__(self, fail_writes=False):
+    def __init__(self, fail_writes=False, incoming=b""):
         self.written = bytearray()
+        self.incoming = bytearray(incoming)  # what the panel prints
+        self.fail_reads = False
         self.lines = []            # ("rts"|"dtr", value) in the order they were set
         self.fail_writes = fail_writes
         self.closed = False
-        self.drained = 0
+        self.reads = 0
 
     @property
     def rts(self):
@@ -290,8 +295,13 @@ class FakePort:
         self.written += data
         return len(data)
 
-    def reset_input_buffer(self):
-        self.drained += 1
+    def read(self, n):
+        self.reads += 1
+        if self.fail_reads:
+            raise panel.TermiosError(5, "Input/output error")  # tcflush/ioctl after the cable is pulled
+        out = bytes(self.incoming[:n])
+        del self.incoming[:n]
+        return out
 
     def close(self):
         self.closed = True
@@ -305,12 +315,13 @@ class SerialOut(UdpRx):
         self.cfg["panel_serial"] = "/dev/led-arcade"
         self.ports, self.opened, self.logs = [], [], []
         self.open_error = None
+        self.answer = USB1         # what each newly opened port has waiting from the panel
 
     def opener(self, path):
         self.opened.append(path)
         if self.open_error:
             raise self.open_error
-        port = FakePort()
+        port = FakePort(incoming=self.answer)
         self.ports.append(port)
         return port
 
@@ -377,12 +388,60 @@ class SerialOut(UdpRx):
         s.step(1.0)
         self.assertTrue(unslip(bytes(self.ports[0].written)))
 
-    def test_drains_the_panels_log_output(self):
+    def test_reads_the_panel_once_a_second(self):
         s = self.sender(self.playing())
         s.step(1.0)
         s.step(1.04)
         s.step(2.1)
-        self.assertEqual(2, self.ports[0].drained)  # once a second, not every frame
+        self.assertEqual(2, self.ports[0].reads)
+
+    def test_unconfirmed_usb_also_sends_wifi(self):
+        # until the panel's stats line says USB packets arrive, Wi-Fi keeps it fed
+        self.answer = b"[stats] up 3s heap 1 refresh 317Hz usb 0 ip 192.168.1.27\r\n[music] listen"
+        s = self.sender(self.playing())
+        s.step(1.0)
+        self.assertTrue(unslip(bytes(self.ports[0].written)))
+        self.assertTrue(self.packets())
+        self.ports[0].incoming += b"ing on udp 4210\r\n" + USB1
+        s.step(2.1)
+        s.step(2.14)
+        self.assertEqual([], self.packets())
+        self.assertTrue(any("over USB" in m for m in self.logs))
+
+    def test_silent_panel_is_reopened(self):
+        # the port opened but the panel never confirms (garbled line, old firmware, wrong device)
+        self.answer = b""
+        s = self.sender(self.playing())
+        s.step(1.0)
+        s.step(12.9)
+        self.assertFalse(self.ports[0].closed)
+        s.step(13.1)
+        self.assertTrue(self.ports[0].closed)
+        self.packets()
+        s.step(13.14)
+        self.assertEqual(2, len(self.opened))
+        s.step(25.2)
+        s.step(37.3)
+        self.assertEqual(1, sum("not hearing" in m for m in self.logs))  # said once, not every 12 s
+
+    def test_lapsed_confirmation_reopens(self):
+        s = self.sender(self.playing())
+        s.step(1.0)
+        self.packets()
+        s.step(12.9)
+        self.assertEqual([], self.packets())
+        s.step(13.1)  # 12 s without a stats line saying usb 1
+        self.assertTrue(self.ports[0].closed)
+        self.assertTrue(self.packets())
+
+    def test_read_error_falls_back_to_udp(self):
+        s = self.sender(self.playing())
+        s.step(1.0)
+        self.packets()
+        self.ports[0].fail_reads = True
+        s.step(2.1)
+        self.assertTrue(self.ports[0].closed)
+        self.assertTrue(self.packets())
 
 if __name__ == "__main__":
     unittest.main()

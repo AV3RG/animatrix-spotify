@@ -53,9 +53,12 @@ then set
 The same packets go down the cable SLIP-framed at 115200 baud (the panel's log
 port; opening it does not reboot the panel). Wi-Fi (`panel_host`) is only used
 while the cable can't be opened or written, and the cable is tried again every
-5 seconds; the log says which one is in use. The panel's bars follow `sync_offset_ms` too; `panel_offset_ms` nudges
-them further if they need it (positive if they lag the music). The panel only listens on the local network, so the laptop has to be
-on the same WiFi.
+5 seconds; the log says which one is in use. The service only trusts the cable
+once the panel's own status line (every 5 s, read back over the same cable)
+says the packets arrive, and sends over Wi-Fi as well until then. Stop the
+service before flashing the panel over USB. The panel's bars follow `sync_offset_ms` too; `panel_offset_ms` nudges
+them further if they need it (positive if they lag the music). Over Wi-Fi the panel only listens on the local network, so the laptop has to be
+on the same Wi-Fi (or use the USB cable, below).
 
 While a panel is set, the service also looks up time-synced lyrics on
 [LRCLIB](https://lrclib.net) for each track (word-timed where LRCLIB has it,
