@@ -8,6 +8,7 @@ dependencies = [
     "numpy>=1.26",
     "pyyaml>=6",
     "yt-dlp[default]>=2026.10.26",
+    "pyserial>=3.5",
 ]
 
 [tool.uv]

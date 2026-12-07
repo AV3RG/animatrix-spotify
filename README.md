@@ -38,7 +38,22 @@ second, whether or not the lid is on:
 
 It sends small UDP packets to port 4210 (`panel_port`) about 30 times a second
 while something plays, once a second otherwise, and makes no extra Spotify
-requests. The panel's bars follow `sync_offset_ms` too; `panel_offset_ms` nudges
+requests.
+
+If the panel's USB cable is plugged into this laptop, send over the cable
+instead and keep that traffic off the Wi-Fi:
+
+    sudo cp 71-led-arcade.rules /etc/udev/rules.d/
+    sudo udevadm control --reload && sudo udevadm trigger
+
+then set
+
+    panel_serial = "/dev/led-arcade"
+
+The same packets go down the cable SLIP-framed at 115200 baud (the panel's log
+port; opening it does not reboot the panel). Wi-Fi (`panel_host`) is only used
+while the cable can't be opened or written, and the cable is tried again every
+5 seconds; the log says which one is in use. The panel's bars follow `sync_offset_ms` too; `panel_offset_ms` nudges
 them further if they need it (positive if they lag the music). The panel only listens on the local network, so the laptop has to be
 on the same WiFi.
 

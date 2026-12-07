@@ -100,7 +100,9 @@ class FakePoller:
         return 60.0
 
 
-class Sender(unittest.TestCase):
+class UdpRx(unittest.TestCase):
+    """A local socket standing in for the panel's Wi-Fi side."""
+
     def setUp(self):
         self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.rx.bind(("127.0.0.1", 0))
@@ -111,11 +113,6 @@ class Sender(unittest.TestCase):
     def tearDown(self):
         self.rx.close()
 
-    def sender(self, poller):
-        s = panel.PanelSender(poller, lambda *a: None)
-        self.addCleanup(s.close)
-        return s
-
     def packets(self):
         out = []
         self.rx.settimeout(0.3)
@@ -125,6 +122,13 @@ class Sender(unittest.TestCase):
         except socket.timeout:
             pass
         return out
+
+
+class Sender(UdpRx):
+    def sender(self, poller):
+        s = panel.PanelSender(poller, lambda *a: None)
+        self.addCleanup(s.close)
+        return s
 
     def test_new_track_sends_meta_art_and_beat(self):
         beats = np.zeros((100 * 50, 10), dtype=np.uint8)
@@ -246,6 +250,139 @@ class Sender(unittest.TestCase):
         s.step(1.0)
         self.assertEqual([], self.packets())
 
+
+def unslip(data):
+    """Frames out of a SLIP byte stream (the panel's SlipDecoder, in Python)."""
+    out = []
+    for raw in data.split(b"\xc0"):
+        if raw:
+            out.append(raw.replace(b"\xdb\xdc", b"\xc0").replace(b"\xdb\xdd", b"\xdb"))
+    return out
+
+
+class FakePort:
+    def __init__(self, fail_writes=False):
+        self.written = bytearray()
+        self.lines = []            # ("rts"|"dtr", value) in the order they were set
+        self.fail_writes = fail_writes
+        self.closed = False
+        self.drained = 0
+
+    @property
+    def rts(self):
+        return None
+
+    @rts.setter
+    def rts(self, v):
+        self.lines.append(("rts", v))
+
+    @property
+    def dtr(self):
+        return None
+
+    @dtr.setter
+    def dtr(self, v):
+        self.lines.append(("dtr", v))
+
+    def write(self, data):
+        if self.fail_writes:
+            raise OSError(5, "Input/output error")  # cable pulled
+        self.written += data
+        return len(data)
+
+    def reset_input_buffer(self):
+        self.drained += 1
+
+    def close(self):
+        self.closed = True
+
+
+class SerialOut(UdpRx):
+    """Over the USB cable: same packets, SLIP framed, Wi-Fi only while the port is unusable."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["panel_serial"] = "/dev/led-arcade"
+        self.ports, self.opened, self.logs = [], [], []
+        self.open_error = None
+
+    def opener(self, path):
+        self.opened.append(path)
+        if self.open_error:
+            raise self.open_error
+        port = FakePort()
+        self.ports.append(port)
+        return port
+
+    def sender(self, poller):
+        s = panel.PanelSender(poller, self.logs.append, serial_opener=self.opener)
+        self.addCleanup(s.close)
+        return s
+
+    def playing(self, cfg=None):
+        state = {"id": "spotify:track:abc", "title": "Song", "artist": "Band", "playing": True,
+                 "duration_ms": 240000, "progress_ms": 60000}
+        return FakePoller(cfg or self.cfg, state, Image.new("L", (124, 124), 0xC0))
+
+    def test_slip_escapes(self):
+        self.assertEqual(b"\xc0\x01\xdb\xdc\x02\xdb\xdd\x03\xc0", panel.slip(b"\x01\xc0\x02\xdb\x03"))
+        p = panel.art_packet(0xC0DBC0DB, bytes([0xC0, 0xDB] * 128))
+        self.assertEqual([p], unslip(panel.slip(p)))
+
+    def test_serial_preferred_over_udp(self):
+        s = self.sender(self.playing())
+        s.step(1000.0)
+        self.assertEqual(["/dev/led-arcade"], self.opened)
+        frames = unslip(bytes(self.ports[0].written))
+        self.assertEqual({1, 2, 3}, {f[3] for f in frames})
+        self.assertIn(panel.meta_packet(panel.track_key("spotify:track:abc"), "Song", "Band"), frames)
+        self.assertEqual([], self.packets())  # nothing over Wi-Fi
+        self.assertTrue(any("USB" in m for m in self.logs))
+
+    def test_serial_opens_without_reset(self):
+        # RTS (EN on the auto-reset circuit) released before DTR: never "RTS on, DTR off", which resets
+        self.sender(self.playing()).step(1.0)
+        self.assertEqual([("rts", False), ("dtr", False)], self.ports[0].lines)
+
+    def test_serial_write_error_falls_back_to_udp(self):
+        s = self.sender(self.playing())
+        s.step(1000.0)
+        self.ports[0].fail_writes = True
+        s.step(1000.04)
+        self.assertTrue(self.ports[0].closed)
+        self.assertEqual([1], [p[3] for p in self.packets()])  # the failed frame went over Wi-Fi
+        s.step(1002.0)  # too soon to try the cable again
+        self.assertEqual(1, len(self.opened))
+        self.assertTrue(self.packets())
+        s.step(1005.1)  # plugged back in
+        self.assertEqual(2, len(self.opened))
+        self.assertTrue(unslip(bytes(self.ports[1].written)))
+        self.assertEqual([], self.packets())
+        self.assertTrue(any("Wi-Fi" in m for m in self.logs))
+
+    def test_serial_open_failure_uses_udp(self):
+        self.open_error = OSError(13, "Permission denied: '/dev/led-arcade'")
+        s = self.sender(self.playing())
+        s.step(1.0)
+        s.step(1.04)
+        self.assertEqual(1, len(self.opened))  # retried every 5 s, not every frame
+        self.assertTrue(self.packets())
+        self.assertEqual(1, sum("Permission denied" in m for m in self.logs))
+
+    def test_serial_only_config_sends(self):
+        cfg = dict(self.cfg, panel_host="")
+        self.assertTrue(panel.wanted(cfg))
+        self.assertFalse(panel.wanted(dict(cfg, panel_serial="")))
+        s = self.sender(self.playing(cfg))
+        s.step(1.0)
+        self.assertTrue(unslip(bytes(self.ports[0].written)))
+
+    def test_drains_the_panels_log_output(self):
+        s = self.sender(self.playing())
+        s.step(1.0)
+        s.step(1.04)
+        s.step(2.1)
+        self.assertEqual(2, self.ports[0].drained)  # once a second, not every frame
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,6 +28,7 @@ DEFAULTS = {
     "pause_timeout": 45,      # seconds a paused track stays on the lid
     "panel_host": "",         # LED Arcade panel to stream to (IP or name), "" = off
     "panel_port": 4210,
+    "panel_serial": "",       # the panel's USB port when it is plugged in here, e.g. "/dev/led-arcade"
     "panel_offset_ms": 0,     # like sync_offset_ms, for the panel's bars
     "lyrics": True,           # look up synced lyrics (LRCLIB) for the panel's word display
 }
@@ -120,7 +121,7 @@ class Poller(threading.Thread):
                         log(f"now playing: {st['title']} - {st['artist']} (on {st['device']})")
                         if cfg["beat_sync"]:
                             self.analyzer.want(st)
-                        if cfg.get("lyrics", True) and cfg.get("panel_host"):
+                        if cfg.get("lyrics", True) and panel.wanted(cfg):
                             self.lyrics.want(st)
                         self.queue_due = cfg["beat_sync"]
                     elif self.queue_due:
@@ -161,7 +162,7 @@ def run(cfg):
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     poller = Poller(cfg)
     poller.start()
-    panel.PanelSender(poller, log).start()  # idles until panel_host is set
+    panel.PanelSender(poller, log).start()  # idles until panel_host or panel_serial is set
     matrix, last_err, lit, last_tick = None, None, False, time.monotonic()
     if cfg["ui_host"]:
         ui.serve(cfg["ui_host"], cfg["ui_port"], poller, load_config, set_config,
