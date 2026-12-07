@@ -1,0 +1,3 @@
+# The LED Arcade panel's USB serial port (CP2102 on the ESP32 board): usable by the logged-in
+# user (plugdev) without root, as /dev/led-arcade, and left alone by ModemManager's probing.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", GROUP="plugdev", MODE="0660", SYMLINK+="led-arcade", ENV{ID_MM_DEVICE_IGNORE}="1"

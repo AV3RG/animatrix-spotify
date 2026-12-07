@@ -1,6 +1,7 @@
 """Panel output: streams what is playing to an LED Arcade panel (16x16 IKEA OBEGRANSAD
-on an ESP32, github.com/AV3RG/led-arcade) over UDP, so the panel can show its own
-beat-synced visualizer and switch to it while music plays.
+on an ESP32, github.com/AV3RG/led-arcade), so the panel can show its own beat-synced
+visualizer and switch to it while music plays. Over the panel's USB cable when it is
+plugged into this machine (`panel_serial`, SLIP framed), else UDP over Wi-Fi.
 
 Packets ('L' 'A', version 1, type; little endian), matching the firmware's link.h:
   1 beat: flags (bit0 playing, bit1 has beat data) | track u32 | progress u16 0-10000 | bands[9] | kick
@@ -16,6 +17,16 @@ import time
 import unicodedata
 import zlib
 
+import serial
+
+try:
+    import termios
+    TermiosError = termios.error  # pyserial lets tcflush/ioctl errors through unwrapped
+except ImportError:  # not on Linux (tests on other systems)
+    class TermiosError(Exception):
+        pass
+
+PORT_ERRORS = (OSError, ValueError, TermiosError)
 from PIL import Image, ImageOps
 
 from . import analysis, lyrics
@@ -23,13 +34,118 @@ from . import analysis, lyrics
 MAX_TEXT = 48
 MAX_WORD = 24
 FPS = 30
-LEAD = 0.08            # seconds: WiFi hop, one panel frame and half a send interval; sync_offset_ms
+LEAD = 0.08            # seconds: Wi-Fi hop, one panel frame and half a send interval; sync_offset_ms
                        # (the owner's correction for the lid) and panel_offset_ms come on top
 META_EVERY = 2.0       # re-sent so a panel that rebooted or lost a packet catches up
 ART_EVERY = 10.0
 IDLE_EVERY = 1.0
 RESOLVE_EVERY = 60.0   # a hostname is looked up again this often...
 RETRY_EVERY = 5.0      # ...or this soon after a failed lookup (the last good address keeps working)
+SERIAL_BAUD = 115200   # the panel's log port; packets use ~2.5 KB/s of it
+SERIAL_RETRY = 5.0     # the USB port is tried again this often while it can't be opened or written
+READ_EVERY = 1.0       # the panel's log lines come back on the same port; its 5 s "[stats]" line
+CONFIRM_WITHIN = 12.0  # says "usb 1" while our packets arrive: without that this long, reopen
+
+
+def wanted(cfg):
+    """Whether a panel is set up at all: a Wi-Fi address or a USB port."""
+    return bool(cfg.get("panel_host") or cfg.get("panel_serial"))
+
+
+def slip(packet):
+    """One packet as a SLIP frame (RFC 1055), as the panel's SlipDecoder reads it."""
+    return b"\xc0" + packet.replace(b"\xdb", b"\xdb\xdd").replace(b"\xc0", b"\xdb\xdc") + b"\xc0"
+
+
+def open_serial(path):
+    port = serial.Serial()
+    port.port, port.baudrate, port.timeout, port.write_timeout = path, SERIAL_BAUD, 0, 0.5
+    port.open()
+    return port
+
+
+class SerialLink:
+    """The panel's USB port. Opening a port raises DTR and RTS together, which the ESP32's
+    auto-reset circuit ignores; they are then released RTS first: "RTS on, DTR off" would pull
+    EN low and reboot the panel (and DTR on with RTS off only touches GPIO0, unused after boot).
+
+    Writing can succeed while the panel hears nothing (a garbled line, old firmware, another
+    device at the path), so the panel's own stats line is the proof: `confirmed()` only while
+    it said "usb 1" within CONFIRM_WITHIN; a port that stays unconfirmed that long is reopened."""
+
+    def __init__(self, log, opener=open_serial):
+        self.log, self.opener = log, opener
+        self.port = self.path = None
+        self.retry_at = -1e9
+        self.read_at = -1e9
+        self.opened_at = self.confirmed_at = None
+        self.rx = b""
+        self.last_err = None
+
+    def close(self):
+        if self.port is not None:
+            try:
+                self.port.close()
+            except PORT_ERRORS:
+                pass
+            self.port = None
+            self.confirmed_at = None
+
+    def confirmed(self, now):
+        return self.port is not None and self.confirmed_at is not None and now - self.confirmed_at < CONFIRM_WITHIN
+
+    def _error(self, msg):
+        if msg != self.last_err:
+            self.log(msg)
+            self.last_err = msg
+
+    def _read(self, now):
+        self.rx = (self.rx + self.port.read(4096))[-4096:]
+        *lines, self.rx = self.rx.split(b"\n")
+        for line in lines:
+            if line.startswith(b"[stats]") and b" usb 1" in line:
+                self.confirmed_at = now
+                self.last_err = None
+
+    def send(self, path, packet, now):
+        """True if the packet went down the cable (see confirmed() for whether it arrives)."""
+        if path != self.path:
+            self.close()
+            self.path, self.retry_at = path, -1e9
+        if self.port is None:
+            if now < self.retry_at:
+                return False
+            self.retry_at = now + SERIAL_RETRY
+            port = None
+            try:
+                port = self.opener(path)
+                port.rts = False
+                port.dtr = False
+            except PORT_ERRORS as e:
+                if port is not None:
+                    try:
+                        port.close()
+                    except PORT_ERRORS:
+                        pass
+                self._error(f"panel output: cannot open {path}: {e}")
+                return False
+            self.port, self.opened_at, self.confirmed_at, self.rx, self.read_at = port, now, None, b"", -1e9
+        try:
+            if now - self.read_at >= READ_EVERY:
+                self.read_at = now
+                self._read(now)
+            if now - (self.confirmed_at or self.opened_at) >= CONFIRM_WITHIN:
+                self._error(f"panel output: the panel is not hearing {path}; reopening it")
+                self.close()
+                self.retry_at = now
+                return False
+            self.port.write(slip(packet))
+            return True
+        except PORT_ERRORS as e:
+            self._error(f"panel output: {path} failed: {e}")
+            self.close()
+            self.retry_at = now + SERIAL_RETRY
+            return False
 
 
 def track_key(track_id):
@@ -77,14 +193,18 @@ def art_packet(track, pixels):
 
 
 class PanelSender(threading.Thread):
-    """Sends the poller's state to `panel_host` about 30 times a second. Independent of the
+    """Sends the poller's state to the panel about 30 times a second: down the USB cable
+    (`panel_serial`) while it works, else to `panel_host` over Wi-Fi. Independent of the
     lid, so the panel keeps working when the matrix is off or missing. Makes no Spotify calls."""
 
-    def __init__(self, poller, log):
+    def __init__(self, poller, log, serial_opener=open_serial):
         super().__init__(daemon=True)
         self.poller = poller
         self.log = log
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.serial = SerialLink(log, serial_opener)
+        self.via = None          # "USB" or "Wi-Fi": logged when it changes
+        self.cfg, self.now = {}, 0.0
         self.addr = None
         self.target = None       # (host, port) the address was resolved for
         self.resolved_at = 0.0
@@ -94,6 +214,7 @@ class PanelSender(threading.Thread):
 
     def close(self):
         self.sock.close()
+        self.serial.close()
 
     def run(self):
         while True:
@@ -137,17 +258,33 @@ class PanelSender(threading.Thread):
             self.log(f"panel output: sending to {host} ({addr[0]}:{addr[1]})")
 
     def _send(self, addr, packet):
+        path = self.cfg.get("panel_serial") or ""
+        if path and self.serial.send(path, packet, self.now) and self.serial.confirmed(self.now):
+            self._via("USB", path)
+            return
+        if addr is None:  # not confirmed yet and no Wi-Fi address: the cable is all there is
+            return
         try:
             self.sock.sendto(packet, addr)
             self.last_err = None
+            self._via("Wi-Fi", f"{addr[0]}:{addr[1]}")
         except OSError as e:
             self._error(f"panel output: send failed: {e}")
+
+    def _via(self, how, where):
+        if how != self.via:
+            if self.via or self.cfg.get("panel_serial"):
+                self.log(f"panel output: over {how} ({where})")
+            self.via = how
 
     def step(self, now):
         poller = self.poller
         cfg = poller.cfg
+        self.cfg, self.now = cfg, now
+        if not cfg.get("panel_serial"):
+            self.serial.close()
         addr = self._address(cfg, now)
-        if addr is None:
+        if addr is None and not cfg.get("panel_serial"):
             return
         st, scene = poller.state, poller.scene
         paused_for = now - poller.paused_since if poller.paused_since else 0
