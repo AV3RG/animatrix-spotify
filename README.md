@@ -62,8 +62,10 @@ on the same Wi-Fi (or use the USB cable, below).
 
 While a panel is set, the service also looks up time-synced lyrics on
 [LRCLIB](https://lrclib.net) for each track (word-timed where LRCLIB has it,
-otherwise estimated inside each line) and sends the word being sung, so the
-panel can flash the lyrics word by word. Only Latin-script lyrics are used,
+otherwise estimated inside each line) and sends the word being sung and the
+whole line around it, so the panel can show the lyrics word by word, as a
+karaoke line or as falling words. It also sends the next track in Spotify's
+queue (already read once per track) for the panel's "up next" card. Only Latin-script lyrics are used,
 since the panel's font is ASCII; romanised Hindi or Urdu works, Devanagari
 doesn't. Lookups are cached in `~/.cache/animatrix-spotify/`; `lyrics = false`
 turns them off.

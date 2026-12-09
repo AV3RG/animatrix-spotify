@@ -3,7 +3,8 @@ Arcade panel's word-by-word display. Same rules as the wordglow app: a word-sync
 `lyricsfile` (YAML) first, then enhanced or plain LRC with word timings estimated inside
 each line by word length. Only Latin-script lyrics are kept (the panel font is ASCII).
 
-Lyrics are reduced to a flat word list [[start_ms, end_ms, text], ...] and cached per track.
+Lyrics are reduced to a flat word list [[start_ms, end_ms, text, line], ...] and cached per track;
+`line` numbers the lines that kept at least one word, for the panel's whole-line karaoke.
 """
 import bisect
 import json
@@ -19,6 +20,8 @@ API = "https://lrclib.net/api/"
 USER_AGENT = "animatrix-spotify (github.com/AV3RG/animatrix-spotify)"
 MISS_RETRY = 7 * 86400     # "no lyrics" is re-checked after a week...
 ERROR_RETRY = 3600         # ...a failed lookup after an hour
+LINE_AHEAD_MS = 3000       # the next line is announced this long before it starts...
+BREAK_MS = 4000            # ...with a count-in when the singing stopped at least this long before
 
 _TIME = re.compile(r"\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)\]")
 _WORD = re.compile(r"<(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)>")
@@ -120,14 +123,48 @@ def from_record(rec):
     letters = [c for l in lines for c in l["text"] if c.isalpha()]
     if not letters or sum(map(_latin, letters)) < 0.9 * len(letters):
         return None
-    words = []
+    words, n = [], 0
     for l in lines:
+        kept = False
         for w in l["words"]:
             text = "".join(c for c in w["text"] if _latin(c)).strip()
             if text:
-                words.append([int(w["start"]), int(w["end"]), text])
-    words.sort(key=lambda w: w[0])
+                words.append([int(w["start"]), int(w["end"]), text, n])
+                kept = True
+        n += kept
+    words.sort(key=lambda w: (w[0], w[3]))
     return words or None
+
+
+def lines_of(words):
+    """The word list regrouped into lines: [{"start", "end", "words": [[start, end, text, line], ...]}].
+    Empty for a word list from before line numbers."""
+    lines = {}
+    for w in words:
+        if len(w) < 4:
+            return []
+        lines.setdefault(w[3], []).append(w)
+    return [{"start": ws[0][0], "end": max(w[1] for w in ws), "words": ws}
+            for _, ws in sorted(lines.items())]
+
+
+def line_at(lines, ms):
+    """(index, word, until_ms, after_break) for the line being sung at ms, or the next one when it
+    starts within LINE_AHEAD_MS (word None, until_ms > 0), else None. word: the last word of the line
+    that has started. after_break: the first line, or one coming after BREAK_MS without singing."""
+    i = bisect.bisect_right([l["start"] for l in lines], ms) - 1
+
+    def after_break(j):
+        return j == 0 or lines[j]["start"] - lines[j - 1]["end"] >= BREAK_MS
+
+    if i >= 0 and ms < lines[i]["end"]:
+        ws = lines[i]["words"]
+        w = bisect.bisect_right([x[0] for x in ws], ms) - 1
+        return i, max(w, 0), 0, after_break(i)
+    j = i + 1
+    if j < len(lines) and lines[j]["start"] - ms <= LINE_AHEAD_MS:
+        return j, None, lines[j]["start"] - ms, after_break(j)
+    return None
 
 
 def word_at(words, ms):
@@ -232,6 +269,8 @@ class LyricsStore:
                 data = json.load(f)
         except (OSError, ValueError):
             return None
+        if data["words"] and len(data["words"][0]) < 4:
+            return None  # from before line numbers: look it up again
         retry = ERROR_RETRY if data.get("error") else MISS_RETRY
         if not data["words"] and time.time() - data.get("at", 0) > retry:
             return None  # worth asking again

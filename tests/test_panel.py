@@ -59,6 +59,34 @@ class Packets(unittest.TestCase):
         self.assertEqual(65535, struct.unpack("<H", panel.word_packet(1, 0, 99999, "x")[10:12])[0])
         self.assertEqual(b"Cafe", panel.word_packet(1, 0, 1, "Café")[13:])
 
+    def test_font_word(self):
+        self.assertEqual("rockroll", panel.font_word("rock&roll"))
+        self.assertEqual("Cafe", panel.font_word("Caf\u00e9"))
+        self.assertEqual("don't", panel.font_word("don't"))
+        self.assertEqual("", panel.font_word("\u266a"))
+
+    def test_line_layout(self):
+        p = panel.line_packet(7, 2, 1, 1500, True, ["Lights", "on", "the", "wall"])
+        self.assertEqual(b"LA\x01\x05" + struct.pack("<IHBHB", 7, 2, 1, 1500, 1) + b"\x12Lights on the wall", p)
+        none = panel.line_packet(7, None, None, 0, False, [])
+        self.assertEqual(b"LA\x01\x05" + struct.pack("<IHBHB", 7, 0xFFFF, 0xFF, 0, 0) + b"\x00", none)
+        self.assertEqual(65535, struct.unpack("<H", panel.line_packet(1, 0, None, 99999, False, ["a"])[11:13])[0])
+
+    def test_line_text_only_font_characters(self):
+        # characters the panel can't draw would split or shift its words: dropped, the word index follows
+        p = panel.line_packet(1, 0, 3, 0, False, ["rock&roll", "\u266a", "all", "night"])
+        self.assertEqual(b"rockroll all night", p[15:])
+        self.assertEqual(2, p[10])
+        self.assertEqual(0, panel.line_packet(1, 0, 1, 0, False, ["rock&roll", "\u266a", "all"])[10])
+        long = panel.line_packet(1, 0, 0, 0, False, ["word"] * 40)
+        self.assertLessEqual(len(long) - 15, panel.MAX_LINE)
+        self.assertEqual(long[14], len(long) - 15)
+        self.assertFalse(long[15:].endswith(b" "))
+
+    def test_next_layout(self):
+        p = panel.next_packet(7, 215.6, "Night Drive", "Demo Band")
+        self.assertEqual(b"LA\x01\x06" + struct.pack("<IH", 7, 216) + b"\x0bNight Drive\x09Demo Band", p)
+
     def test_track_key(self):
         a = panel.track_key("spotify:track:abc")
         self.assertEqual(a, panel.track_key("spotify:track:abc"))
@@ -95,9 +123,11 @@ class FakePoller:
         self.analyzer = FakeAnalyzer(beats)
         self.lyrics = FakeLyrics(words)
         self.paused_since = None
+        self.pos = 60.0
+        self.next_track = self.next_for = None
 
     def position(self, now):
-        return 60.0
+        return self.pos
 
 
 class UdpRx(unittest.TestCase):
@@ -228,6 +258,55 @@ class Sender(UdpRx):
         self.assertEqual(1, struct.unpack("<H", word[8:10])[0])
         self.assertAlmostEqual(400, struct.unpack("<H", word[10:12])[0], delta=2)
         self.assertEqual(b"Waiting", word[13:])
+
+    def test_sends_the_line_on_change_and_twice_a_second(self):
+        t = int((60.0 + panel.LEAD) * 1000)
+        words = [[t - 100, t + 400, "Waiting", 0], [t + 400, t + 900, "in", 0], [t + 900, t + 1500, "car", 0]]
+        state = {"id": "w", "title": "T", "artist": "", "playing": True, "duration_ms": 240000, "progress_ms": 0}
+        poller = FakePoller(self.cfg, state, None, None, words)
+        s = self.sender(poller)
+        lines = lambda: [p for p in self.packets() if p[3] == 5]
+        s.step(1.0)
+        got = lines()
+        self.assertEqual(1, len(got))
+        self.assertEqual(0, struct.unpack("<H", got[0][8:10])[0])
+        self.assertEqual(0, got[0][10])
+        self.assertEqual(b"Waiting in car", got[0][15:])
+        s.step(1.1)  # same word: not again yet
+        self.assertEqual([], lines())
+        poller.pos = 60.5  # the next word
+        s.step(1.2)
+        got = lines()
+        self.assertEqual(1, len(got))
+        self.assertEqual(1, got[0][10])
+        s.step(1.75)  # nothing changed for half a second: again
+        self.assertEqual(1, len(lines()))
+
+    def test_old_words_send_no_lines(self):
+        t = int((60.0 + panel.LEAD) * 1000)
+        state = {"id": "w", "title": "T", "artist": "", "playing": True, "duration_ms": 240000, "progress_ms": 0}
+        s = self.sender(FakePoller(self.cfg, state, None, None, [[t - 100, t + 400, "Waiting"]]))
+        s.step(1.0)
+        self.assertEqual([], [p for p in self.packets() if p[3] == 5])
+
+    def test_sends_up_next_when_known(self):
+        state = {"id": "w", "title": "T", "artist": "", "playing": True, "duration_ms": 215000, "progress_ms": 0}
+        poller = FakePoller(self.cfg, state)
+        poller.next_track, poller.next_for = {"title": "Night Drive", "artist": "Demo Band"}, "w"
+        s = self.sender(poller)
+        nexts = lambda: [p for p in self.packets() if p[3] == 6]
+        s.step(1.0)
+        got = nexts()
+        self.assertEqual(1, len(got))
+        self.assertEqual(215, struct.unpack("<H", got[0][8:10])[0])
+        self.assertIn(b"Night Drive", got[0])
+        s.step(2.0)
+        self.assertEqual([], nexts())  # every 2 s
+        s.step(3.1)
+        self.assertEqual(1, len(nexts()))
+        poller.next_for = "an earlier track"
+        s.step(6.0)
+        self.assertEqual([], nexts())
 
     def test_paused_sends_no_word(self):
         words = [[0, 999999, "held"]]

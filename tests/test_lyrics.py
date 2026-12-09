@@ -69,6 +69,34 @@ class Picking(unittest.TestCase):
         self.assertIsNone(lyrics.word_at([], 10))
 
 
+class Lines(unittest.TestCase):
+    def test_words_carry_their_line(self):
+        words = lyrics.from_record({"syncedLyrics": "[00:01.00]Hello there\n[00:05.00]Second line here"})
+        self.assertEqual([0, 0, 1, 1, 1], [w[3] for w in words])
+
+    def test_line_numbers_skip_lines_without_words(self):
+        words = lyrics.from_record({"syncedLyrics": "[00:01.00]Hello\n[00:03.00]\u266a\n[00:05.00]Again"})
+        self.assertEqual([("Hello", 0), ("Again", 1)], [(w[2], w[3]) for w in words])
+
+    def test_lines_and_line_at(self):
+        words = [[1000, 1500, "WE", 0], [1500, 3000, "GLOW", 0], [9000, 9500, "ALL", 1],
+                 [9500, 11000, "NIGHT", 1], [11500, 12000, "LONG", 2]]
+        lines = lyrics.lines_of(words)
+        self.assertEqual(3, len(lines))
+        self.assertEqual((1000, 3000), (lines[0]["start"], lines[0]["end"]))
+        self.assertEqual(["WE", "GLOW"], [w[2] for w in lines[0]["words"]])
+        at = lyrics.line_at
+        self.assertEqual((0, None, 500, True), at(lines, 500))     # the first line counts as after a break
+        self.assertEqual((0, 1, 0, True), at(lines, 2000))
+        self.assertIsNone(at(lines, 4000))                         # 5 s before the next line: nothing yet
+        self.assertEqual((1, None, 2000, True), at(lines, 7000))   # 2 s away, after a 6 s break
+        self.assertEqual((1, 0, 0, True), at(lines, 9200))
+        self.assertEqual((2, None, 300, False), at(lines, 11200))  # a short gap: preview, no break
+        self.assertEqual((2, 0, 0, False), at(lines, 11600))
+        self.assertIsNone(at(lines, 20000))
+        self.assertEqual([], lyrics.lines_of([[0, 100, "old"]]))   # a cache from before line numbers
+
+
 class Store(unittest.TestCase):
     def wait(self, store, track_id, timeout=3):
         end = time.time() + timeout
@@ -96,6 +124,24 @@ class Store(unittest.TestCase):
             s2.start()
             s2.want(track)
             self.assertEqual("Hello", self.wait(s2, track["id"])[0][2])
+            self.assertEqual(1, len(calls))
+
+    def test_old_cache_without_lines_is_looked_up_again(self):
+        calls = []
+
+        def lookup(track):
+            calls.append(track["id"])
+            return {"duration": 200, "syncedLyrics": "[00:01.00]Hello there"}
+
+        with tempfile.TemporaryDirectory() as d:
+            track = {"id": "spotify:track:a", "title": "T", "artist": "A", "duration_ms": 200000, "kind": "track"}
+            with open(os.path.join(d, lyrics._safe(track["id"]) + ".lyrics.json"), "w") as f:
+                json.dump({"words": [[1000, 2000, "Hello"]], "at": time.time(), "error": False}, f)
+            s = lyrics.LyricsStore(d, lookup)
+            s.start()
+            s.want(track)
+            got = self.wait(s, track["id"])
+            self.assertEqual(4, len(got[0]))
             self.assertEqual(1, len(calls))
 
     def test_lookup_failure_is_a_miss(self):
