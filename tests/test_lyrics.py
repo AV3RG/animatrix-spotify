@@ -144,6 +144,22 @@ class Store(unittest.TestCase):
             self.assertEqual(4, len(got[0]))
             self.assertEqual(1, len(calls))
 
+    def test_failed_refetch_keeps_old_lyrics(self):
+        def lookup(track):
+            raise OSError("lrclib down")
+
+        with tempfile.TemporaryDirectory() as d:
+            track = {"id": "spotify:track:a", "title": "T", "artist": "A", "duration_ms": 200000, "kind": "track"}
+            path = os.path.join(d, lyrics._safe(track["id"]) + ".lyrics.json")
+            with open(path, "w") as f:
+                json.dump({"words": [[1000, 2000, "Hello"]], "at": time.time(), "error": False}, f)
+            s = lyrics.LyricsStore(d, lookup)
+            s.start()
+            s.want(track)
+            self.assertEqual([[1000, 2000, "Hello"]], self.wait(s, track["id"]))  # words still work
+            with open(path) as f:
+                self.assertEqual([[1000, 2000, "Hello"]], json.load(f)["words"])  # tried again next time
+
     def test_lookup_failure_is_a_miss(self):
         def lookup(track):
             raise OSError("lrclib down")

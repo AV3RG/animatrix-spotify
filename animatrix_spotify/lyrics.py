@@ -263,11 +263,16 @@ class LyricsStore:
     def _path(self, track_id):
         return os.path.join(self.dir, _safe(track_id) + ".lyrics.json")
 
-    def _cached(self, track_id):
+    def _read(self, track_id):
         try:
             with open(self._path(track_id)) as f:
-                data = json.load(f)
+                return json.load(f)
         except (OSError, ValueError):
+            return None
+
+    def _cached(self, track_id):
+        data = self._read(track_id)
+        if data is None:
             return None
         if data["words"] and len(data["words"][0]) < 4:
             return None  # from before line numbers: look it up again
@@ -289,11 +294,15 @@ class LyricsStore:
                 except Exception as e:
                     self.log(f"lyrics lookup failed for {t.get('title')}: {e}")
                     words, error = [], True
-                try:
-                    with open(self._path(t["id"]), "w") as f:
-                        json.dump({"words": words, "at": time.time(), "error": error}, f)
-                except OSError:
-                    pass
+                old = (self._read(t["id"]) or {}).get("words")
+                if not words and old:
+                    words = old  # lyrics from before line numbers still beat none; tried again next time
+                else:
+                    try:
+                        with open(self._path(t["id"]), "w") as f:
+                            json.dump({"words": words, "at": time.time(), "error": error}, f)
+                    except OSError:
+                        pass
                 if words:
                     self.log(f"lyrics ready: {t.get('title')} ({len(words)} words)")
             self.ready[t["id"]] = words
