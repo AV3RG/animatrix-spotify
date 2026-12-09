@@ -76,6 +76,8 @@ class Poller(threading.Thread):
         self.message = ""      # current problem, shown in the control panel
         self.idle_since = time.monotonic()
         self.queue_due = False
+        self.next_track = None # first track of the queue (for the panel's "up next" card)...
+        self.next_for = None   # ...as seen while this track id was playing
         self.anchor = 0.0      # song position (s) minus monotonic clock, smoothed across polls
         self.analyzer = analysis.Analyzer()
         self.analyzer.start()
@@ -123,12 +125,15 @@ class Poller(threading.Thread):
                             self.analyzer.want(st)
                         if cfg.get("lyrics", True) and panel.wanted(cfg):
                             self.lyrics.want(st)
-                        self.queue_due = cfg["beat_sync"]
+                        self.queue_due = cfg["beat_sync"] or panel.wanted(cfg)
                     elif self.queue_due:
                         # second sighting of a track: it was not skipped, so its
                         # queue is worth a request
                         self.queue_due = False
-                        self.analyzer.want(st, sp.queue())
+                        queue = sp.queue()
+                        self.next_track, self.next_for = (queue[0] if queue else None), st["id"]
+                        if cfg["beat_sync"]:
+                            self.analyzer.want(st, queue)
                     if st["playing"]:
                         self.idle_since = time.monotonic()
                         self.paused_since = None

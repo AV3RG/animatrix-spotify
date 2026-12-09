@@ -8,8 +8,12 @@ Packets ('L' 'A', version 1, type; little endian), matching the firmware's link.
   2 meta: track u32 | len | title | len | artist      (ASCII, each <= 48 bytes)
   3 art:  track u32 | 256 bytes, 16x16 greyscale, row-major
   4 word: track u32 | index u16 (0xFFFF = none now) | ms left u16 | len | text (ASCII, <= 24 bytes)
+  5 line: track u32 | index u16 (0xFFFF = none) | word u8 (0xFF = not started) | ms until it starts u16
+          | flags (bit0: after a break) | len | text (<= 120 bytes: words of font characters, one space apart)
+  6 next: track u32 (playing now) | its length in s u16 | len | title | len | artist   (the track after it)
 """
 import ipaddress
+import re
 import socket
 import struct
 import threading
@@ -33,6 +37,8 @@ from . import analysis, lyrics
 
 MAX_TEXT = 48
 MAX_WORD = 24
+MAX_LINE = 120
+LINE_EVERY = 0.5       # a line is re-sent this often even when nothing changed (the panel counts down)
 FPS = 30
 LEAD = 0.08            # seconds: Wi-Fi hop, one panel frame and half a send interval; sync_offset_ms
                        # (the owner's correction for the lid) and panel_offset_ms come on top
@@ -158,6 +164,15 @@ def panel_text(s):
     return unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode()
 
 
+_NOT_FONT = re.compile(r"[^A-Za-z0-9:./%'?-]")
+
+
+def font_word(s):
+    """One lyric word as the panel's font draws it: accents folded, anything else dropped (a space or
+    an undrawable character would split or shift the words the panel counts)."""
+    return _NOT_FONT.sub("", panel_text(s))
+
+
 def _clamp(v, lo, hi):
     return max(lo, min(hi, int(round(v))))
 
@@ -180,6 +195,32 @@ def word_packet(track, index, left_ms, text):
     t = panel_text(text).encode()[:MAX_WORD]
     idx = 0xFFFF if index is None else _clamp(index, 0, 0xFFFE)
     return b"LA\x01\x04" + struct.pack("<IHH", track, idx, _clamp(left_ms, 0, 0xFFFF)) + bytes([len(t)]) + t
+
+
+def line_packet(track, index, word, until_ms, after_break, texts):
+    """The lyric line `index` (None: no line now); `word` indexes `texts`, None before it starts."""
+    tokens, w = [], 0
+    for j, t in enumerate(texts if index is not None else []):
+        if j == word:
+            w = len(tokens) if font_word(t) else max(len(tokens) - 1, 0)
+        if font_word(t):
+            tokens.append(font_word(t))
+    text = " ".join(tokens).encode()
+    while len(text) > MAX_LINE:
+        tokens.pop()
+        text = " ".join(tokens).encode()
+    idx = 0xFFFF if index is None else _clamp(index, 0, 0xFFFE)
+    wi = 0xFF if index is None or word is None else min(w, 0xFE)
+    return (b"LA" + struct.pack("<IHBHB", track, idx, wi, _clamp(until_ms, 0, 0xFFFF), 1 if after_break else 0)
+            + bytes([len(text)]) + text)
+
+
+def next_packet(track, duration_s, title, artist):
+    """What plays after `track` (which lasts duration_s)."""
+    t = panel_text(title).encode()[:MAX_TEXT]
+    a = panel_text(artist).encode()[:MAX_TEXT]
+    return (b"LA" + struct.pack("<IH", track, _clamp(duration_s, 0, 0xFFFF))
+            + bytes([len(t)]) + t + bytes([len(a)]) + a)
 
 
 def art16(img):
@@ -209,7 +250,9 @@ class PanelSender(threading.Thread):
         self.target = None       # (host, port) the address was resolved for
         self.resolved_at = 0.0
         self.track = None
-        self.meta_at = self.art_at = self.idle_at = -1e9
+        self.meta_at = self.art_at = self.idle_at = self.next_at = -1e9
+        self.line_key, self.line_at = None, -1e9
+        self.lines_of = (None, [])  # (word list, its lines): regrouped when the word list changes
         self.last_err = None
 
     def close(self):
@@ -298,10 +341,14 @@ class PanelSender(threading.Thread):
         track = track_key(st["id"])
         if track != self.track:
             self.track = track
-            self.meta_at = self.art_at = -1e9
+            self.meta_at = self.art_at = self.next_at = -1e9
         if now - self.meta_at >= META_EVERY:
             self.meta_at = now
             self._send(addr, meta_packet(track, st["title"], st["artist"]))
+        nxt = getattr(poller, "next_track", None)
+        if nxt and getattr(poller, "next_for", None) == st["id"] and now - self.next_at >= META_EVERY:
+            self.next_at = now
+            self._send(addr, next_packet(track, st["duration_ms"] / 1000, nxt["title"], nxt["artist"]))
         if scene.art is not None and now - self.art_at >= ART_EVERY:
             self.art_at = now
             self._send(addr, art_packet(track, art16(scene.art)))
@@ -325,7 +372,26 @@ class PanelSender(threading.Thread):
             t = (pos + LEAD + (cfg.get("sync_offset_ms", 0) + cfg.get("panel_offset_ms", 0)) / 1000) * 1000
             hit = lyrics.word_at(words, t) if st["playing"] else None
             if hit:
-                i, (start, end, text) = hit
+                i, (start, end, text, *_) = hit
                 self._send(addr, word_packet(track, i, end - t, text))
             else:
                 self._send(addr, word_packet(track, None, 0, ""))
+            self._send_line(addr, track, words, t if st["playing"] else None)
+
+    def _send_line(self, addr, track, words, t):
+        """The line for the whole-line karaoke: when it changes, else every LINE_EVERY."""
+        if self.lines_of[0] is not words:
+            self.lines_of = (words, lyrics.lines_of(words))
+        lines = self.lines_of[1]
+        if not lines:
+            return  # a word list from before line numbers
+        hit = lyrics.line_at(lines, t) if t is not None else None
+        key = (track,) + ((hit[0], hit[1], hit[3]) if hit else (None,))
+        if key == self.line_key and self.now - self.line_at < LINE_EVERY:
+            return
+        self.line_key, self.line_at = key, self.now
+        if hit:
+            i, w, until, brk = hit
+            self._send(addr, line_packet(track, i, w, until, brk, [x[2] for x in lines[i]["words"]]))
+        else:
+            self._send(addr, line_packet(track, None, None, 0, False, []))
